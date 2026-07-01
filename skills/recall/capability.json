@@ -1,0 +1,7 @@
+{
+  "id": "tether.recall",
+  "mode": "read",
+  "requires": ["fs.read", "proc.exec"],
+  "side_effects": [],
+  "aliases": ["find", "remember"]
+}

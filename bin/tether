@@ -1,0 +1,450 @@
+#!/usr/bin/env python3
+"""tether — personal agent context infrastructure CLI.
+
+Subcommands: boot, recall, handoff, audit, index, doctor, update.
+
+The repo is the source of truth; the installed copy lives in ~/.tether.
+Editing the repo does nothing until you reinstall (`tether update` or
+re-run install.sh). `tether doctor` reports repo-vs-installed drift.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+if sys.version_info < (3, 11):
+    for _cand in ("python3.13", "python3.12", "python3.11"):
+        _path = shutil.which(_cand)
+        if _path:
+            os.execv(_path, [_path] + sys.argv)
+    sys.exit("tether: Python 3.11+ required and none found on PATH")
+
+_HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.dirname(_HERE))
+
+from core import __version__, ledger, locations, memory, memory_graph  # noqa: E402
+from core import memory_index, memory_trim, pickups, skills  # noqa: E402
+
+P = locations.paths()
+
+
+def _say(line=""):
+    print(line)
+
+
+def _warn(line):
+    print(f"  ⚠ {line}")
+
+
+def _err(line):
+    print(f"  ✗ {line}")
+
+
+def _ok(line):
+    print(f"  ✓ {line}")
+
+
+def _load_memories():
+    return memory.load_memories(P["memory"])
+
+
+# ----------------------------------------------------------------- boot
+
+def cmd_boot(args):
+    _say(f"tether {__version__} — session boot")
+    _say()
+
+    idx_path = locations.memory_index_json()
+    mems = _load_memories()
+    if os.path.isfile(idx_path):
+        try:
+            idx = memory_index.load_index_json(idx_path)
+            _say(f"Memory: {idx.get('memory_count', len(mems))} facts "
+                 f"(index generated {idx.get('generated', '?')})")
+            for cluster in idx.get("clusters", []):
+                fresh = cluster.get("freshest") or "unstamped"
+                _say(f"  • {cluster['header']} — {cluster['size']} linked "
+                     f"memories, freshest {fresh}")
+            singles = idx.get("singletons", [])
+            if singles:
+                _say(f"  • {len(singles)} standalone memories")
+        except (json.JSONDecodeError, KeyError) as exc:
+            _warn(f"MEMORY-INDEX.json unreadable ({exc}); run `tether index`")
+    else:
+        _say(f"Memory: {len(mems)} facts (no MEMORY-INDEX.json yet — "
+             "run `tether index`)")
+
+    md_path = locations.memory_index_md()
+    if os.path.isfile(md_path):
+        with open(md_path, encoding="utf-8") as fh:
+            report = memory_index.validate_memory_md(fh.read())
+        for w in report["warnings"] + report["errors"]:
+            _warn(w)
+
+    _say()
+    active = pickups.active_pickups(P["pickups"])
+    if active:
+        _say(f"Active pickups ({len(active)}):")
+        for p in active:
+            _say(f"  • {p.name or p.filename} — {p.status or 'no status line'}, "
+                 f"last updated {p.last_updated or 'never'}")
+        _say("  Open threads in pickups are write-time hypotheses — "
+             "re-verify upstream before acting.")
+    else:
+        _say("Active pickups: none")
+
+    _say()
+    events, malformed = ledger.read_events(P["ledger"])
+    if malformed:
+        _warn(f"ledger has {malformed} malformed line(s)")
+    others = ledger.active_sessions(events)
+    if others:
+        _warn(f"{len(others)} session(s) appear active (start without end):")
+        for ev in others:
+            _say(f"      {ev.get('session_id')} since {ev.get('ts')}")
+    else:
+        _say("Ledger: no other active sessions")
+
+    if args.topic:
+        _say()
+        _say(f"Recall for {args.topic!r}:")
+        _print_recall(args.topic, limit=5)
+
+
+# ----------------------------------------------------------------- recall
+
+def _print_recall(topic, limit=10):
+    mems = _load_memories()
+    ranked = memory.rank_memories(mems, topic)
+    if not ranked:
+        _say("  no memory matches")
+    for score, m in ranked[:limit]:
+        stamp = f", verified {m.last_verified}" if m.last_verified else ""
+        _say(f"  {score:6.1f}  {m.filename} — {m.description}{stamp}")
+
+    hits = memory.grep(
+        re.escape(topic), memory_dir=os.devnull, pickups_dir=P["pickups"]
+    )
+    if hits:
+        _say("  pickup matches:")
+        seen = set()
+        for path, no, _line in hits:
+            if path not in seen:
+                seen.add(path)
+                _say(f"          {os.path.basename(path)}:{no}")
+
+
+def cmd_recall(args):
+    _print_recall(" ".join(args.topic))
+
+
+# ----------------------------------------------------------------- handoff
+
+def cmd_handoff(args):
+    session_id = args.session_id or os.environ.get("TETHER_SESSION_ID") or "manual"
+    event = {
+        "event": "handoff",
+        "session_id": session_id,
+        "workspace": "default",
+    }
+    if args.project:
+        event["project"] = args.project
+    if args.pickup:
+        event["pickup_path"] = args.pickup
+    record = ledger.append_event(P["ledger"], event)
+    _ok(f"handoff event appended at {record['ts']}")
+    _say()
+    _say("Before closing, make sure the pickup reflects reality:")
+    _say("  1. Status line still correct (Active/Shelved/Complete)?")
+    _say("  2. What shipped this session is written down.")
+    _say("  3. Open threads + next steps updated; external IDs labeled.")
+    _say("  4. last_updated bumped to today.")
+    _say("  5. Completed project? Move the pickup to _archive/.")
+    _say("Skip anything the runtime's auto-memory already carries.")
+
+
+# ----------------------------------------------------------------- audit
+
+def cmd_audit(args):
+    failures = 0
+    mems = _load_memories()
+    _say(f"Memory audit — {len(mems)} memories")
+
+    trim = memory_trim.staleness_report(mems)
+    for fname, age, reinf in trim["stale"]:
+        _warn(f"stale: {fname} (verified {age}d ago, reinforced {reinf}x)")
+    if trim["unstamped"]:
+        _warn(f"unstamped (no last_verified): {', '.join(trim['unstamped'])}")
+
+    for src, target in memory_graph.broken_links(mems):
+        _err(f"broken link: {src} → {target}")
+        failures += 1
+    for a, b in memory_graph.one_way_links(mems):
+        _warn(f"one-way link: {a} → {b} (reciprocal proposal — human review only)")
+
+    md_path = locations.memory_index_md()
+    if os.path.isfile(md_path):
+        with open(md_path, encoding="utf-8") as fh:
+            text = fh.read()
+        report = memory_index.validate_memory_md(text)
+        for w in report["warnings"]:
+            _warn(w)
+        for e in report["errors"]:
+            _err(e)
+            failures += 1
+        drift = memory_index.index_drift(text, mems)
+        for f in drift["missing_from_index"]:
+            _warn(f"on disk but not in MEMORY.md: {f}")
+        for f in drift["missing_from_disk"]:
+            _err(f"in MEMORY.md but not on disk: {f}")
+            failures += 1
+    elif mems:
+        _warn("MEMORY.md missing while memories exist")
+
+    _say()
+    _say("Ledger audit")
+    events, malformed = ledger.read_events(P["ledger"])
+    if malformed:
+        _err(f"{malformed} malformed ledger line(s)")
+        failures += 1
+    cov = ledger.handoff_coverage(events)
+    _say(f"  ended sessions: {cov['ended_sessions']}, meaningful: "
+         f"{cov['meaningful_sessions']}, with handoff: {cov['covered']}")
+    for s in cov["flagged"]:
+        _warn(f"session {s['session_id']} ran {s['minutes']:.0f}m and ended "
+              "without a handoff")
+
+    _say()
+    _say("Pickup audit")
+    for p, age in pickups.stale_pickups(P["pickups"]):
+        label = f"{age}d old" if age is not None else "no last_updated"
+        _warn(f"stale pickup: {p.filename} ({label})")
+
+    _say()
+    if failures:
+        _err(f"audit finished with {failures} failure(s)")
+        return 1
+    _ok("audit clean (warnings above are advisory)")
+    return 0
+
+
+# ----------------------------------------------------------------- index
+
+def cmd_index(args):
+    mems = _load_memories()
+    idx = memory_index.generate_index_json(mems)
+    memory_index.write_index_json(locations.memory_index_json(), idx)
+    _ok(f"MEMORY-INDEX.json written ({idx['memory_count']} memories, "
+        f"{len(idx['clusters'])} clusters)")
+
+    md_path = locations.memory_index_md()
+    if args.write_memory_md or not os.path.isfile(md_path):
+        with open(md_path, "w", encoding="utf-8") as fh:
+            fh.write(memory_index.generate_memory_md(mems))
+        _ok("MEMORY.md regenerated")
+    else:
+        with open(md_path, encoding="utf-8") as fh:
+            text = fh.read()
+        drift = memory_index.index_drift(text, mems)
+        for f in drift["missing_from_index"]:
+            _warn(f"on disk but not in MEMORY.md: {f}")
+        for f in drift["missing_from_disk"]:
+            _warn(f"in MEMORY.md but not on disk: {f}")
+        report = memory_index.validate_memory_md(text)
+        for msg in report["warnings"] + report["errors"]:
+            _warn(msg)
+        _say("  (MEMORY.md is curated — pass --write-memory-md to regenerate)")
+    return 0
+
+
+# ----------------------------------------------------------------- doctor
+
+def _hash_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _tree_hashes(root, subdirs=("core", "hooks", "jobs"), files=("bin/tether",)):
+    out = {}
+    for sub in subdirs:
+        base = os.path.join(root, sub)
+        if not os.path.isdir(base):
+            continue
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = [d for d in dirnames if d != "__pycache__"]
+            for fn in sorted(filenames):
+                if fn.endswith(".pyc"):
+                    continue
+                full = os.path.join(dirpath, fn)
+                out[os.path.relpath(full, root)] = _hash_file(full)
+    for rel in files:
+        full = os.path.join(root, rel)
+        if os.path.isfile(full):
+            out[rel] = _hash_file(full)
+    return out
+
+
+def cmd_doctor(args):
+    failures = 0
+    _say(f"tether doctor — v{__version__}, python {sys.version.split()[0]}")
+
+    for key in ("memory", "rules", "pickups", "pickups_archive", "longform",
+                "core", "hooks"):
+        if os.path.isdir(P[key]):
+            _ok(f"{key} dir present")
+        else:
+            _err(f"{key} dir missing: {P[key]}")
+            failures += 1
+
+    mem_link = P["memory"]
+    if os.path.islink(mem_link):
+        target = os.path.realpath(mem_link)
+        if os.path.isdir(target):
+            _ok(f"memory symlink → {target}")
+        else:
+            _err(f"memory symlink target missing: {target}")
+            failures += 1
+    elif os.path.isdir(mem_link):
+        _warn("memory is a real directory, not a symlink to the runtime "
+              "auto-memory store — two copies risk divergence")
+
+    idx_path = locations.memory_index_json()
+    if os.path.isfile(idx_path):
+        try:
+            memory_index.load_index_json(idx_path)
+            _ok("MEMORY-INDEX.json parses")
+        except json.JSONDecodeError as exc:
+            _err(f"MEMORY-INDEX.json invalid: {exc}")
+            failures += 1
+
+    events, malformed = ledger.read_events(P["ledger"])
+    if malformed:
+        _err(f"ledger: {malformed} malformed line(s)")
+        failures += 1
+    else:
+        _ok(f"ledger well-formed ({len(events)} events)")
+
+    cli_link = os.path.expanduser("~/.local/bin/tether")
+    if os.path.islink(cli_link) or os.path.isfile(cli_link):
+        _ok("CLI present at ~/.local/bin/tether")
+    else:
+        _warn("CLI not linked into ~/.local/bin")
+    path_dirs = os.environ.get("PATH", "").split(":")
+    if os.path.expanduser("~/.local/bin") not in path_dirs:
+        _warn("~/.local/bin is not on PATH")
+
+    manifest_path = P["manifest"]
+    if os.path.isfile(manifest_path):
+        with open(manifest_path, encoding="utf-8") as fh:
+            manifest = json.load(fh)
+        repo = manifest.get("repo", "")
+        _say(f"  installed v{manifest.get('version', '?')} from {repo}")
+        if os.path.isdir(repo):
+            repo_hashes = _tree_hashes(repo)
+            drift = sorted(
+                set(repo_hashes.items()) ^ set(manifest.get("files", {}).items())
+            )
+            changed = sorted({rel for rel, _ in drift})
+            if changed:
+                _warn("repo differs from installed copy — edits do nothing "
+                      "until you reinstall. Run `tether update`. Changed:")
+                for rel in changed:
+                    _say(f"      {rel}")
+            else:
+                _ok("installed copy matches repo")
+        else:
+            _warn(f"repo path from manifest not found: {repo}")
+    else:
+        _warn("no install manifest — was install.sh run?")
+
+    _say()
+    if failures:
+        _err(f"doctor found {failures} failure(s)")
+        return 1
+    _ok("doctor clean")
+    return 0
+
+
+# ----------------------------------------------------------------- update
+
+def cmd_update(args):
+    manifest_path = P["manifest"]
+    if not os.path.isfile(manifest_path):
+        _err("no install manifest; run install.sh from the repo instead")
+        return 1
+    with open(manifest_path, encoding="utf-8") as fh:
+        manifest = json.load(fh)
+    repo = manifest.get("repo", "")
+    if not os.path.isdir(repo):
+        _err(f"repo not found: {repo}")
+        return 1
+
+    remotes = subprocess.run(
+        ["git", "-C", repo, "remote"], capture_output=True, text=True
+    ).stdout.strip()
+    if remotes:
+        _say(f"pulling {repo} …")
+        pull = subprocess.run(["git", "-C", repo, "pull", "--ff-only"])
+        if pull.returncode != 0:
+            _err("git pull failed; resolve manually and re-run")
+            return 1
+    else:
+        _say("no git remote configured — reinstalling from local repo as-is")
+
+    installer = os.path.join(repo, "install.sh")
+    if not os.path.isfile(installer):
+        _err(f"install.sh missing in {repo}")
+        return 1
+    return subprocess.run(["sh", installer]).returncode
+
+
+# ----------------------------------------------------------------- main
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="tether", description="personal agent context infrastructure"
+    )
+    parser.add_argument("--version", action="version", version=__version__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_boot = sub.add_parser("boot", help="deterministic session context")
+    p_boot.add_argument("topic", nargs="?", help="optional recall topic")
+    p_boot.set_defaults(func=cmd_boot)
+
+    p_recall = sub.add_parser("recall", help="ranked memory + pickup retrieval")
+    p_recall.add_argument("topic", nargs="+")
+    p_recall.set_defaults(func=cmd_recall)
+
+    p_handoff = sub.add_parser("handoff", help="persist in-flight state")
+    p_handoff.add_argument("--project")
+    p_handoff.add_argument("--pickup")
+    p_handoff.add_argument("--session-id")
+    p_handoff.set_defaults(func=cmd_handoff)
+
+    p_audit = sub.add_parser("audit", help="memory/ledger/pickup audit")
+    p_audit.set_defaults(func=cmd_audit)
+
+    p_index = sub.add_parser("index", help="regenerate MEMORY-INDEX.json")
+    p_index.add_argument("--write-memory-md", action="store_true")
+    p_index.set_defaults(func=cmd_index)
+
+    p_doctor = sub.add_parser("doctor", help="end-to-end health check")
+    p_doctor.set_defaults(func=cmd_doctor)
+
+    p_update = sub.add_parser("update", help="pull repo and reinstall")
+    p_update.set_defaults(func=cmd_update)
+
+    args = parser.parse_args(argv)
+    return args.func(args) or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

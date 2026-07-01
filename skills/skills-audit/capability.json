@@ -1,0 +1,7 @@
+{
+  "id": "tether.skills-audit",
+  "mode": "read",
+  "requires": ["fs.read", "proc.exec"],
+  "side_effects": [],
+  "aliases": ["audit-skills"]
+}

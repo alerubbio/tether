@@ -1,0 +1,7 @@
+{
+  "id": "tether.handoff",
+  "mode": "write",
+  "requires": ["fs.read", "fs.write", "proc.exec"],
+  "side_effects": ["pickup file edit", "ledger append"],
+  "aliases": ["close", "wrap-up"]
+}

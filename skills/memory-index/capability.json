@@ -1,0 +1,7 @@
+{
+  "id": "tether.memory-index",
+  "mode": "write",
+  "requires": ["fs.read", "fs.write", "proc.exec"],
+  "side_effects": ["MEMORY-INDEX.json rewrite", "frontmatter freshness backfill after approval"],
+  "aliases": ["reindex"]
+}

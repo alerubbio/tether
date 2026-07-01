@@ -1,0 +1,7 @@
+{
+  "id": "tether.boot",
+  "mode": "read",
+  "requires": ["fs.read", "proc.exec"],
+  "side_effects": [],
+  "aliases": ["boot", "start"]
+}

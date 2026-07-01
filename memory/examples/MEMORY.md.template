@@ -1,0 +1,11 @@
+# MEMORY.md — one line per memory. Keep each line under 200 chars and
+# the whole file under 24KB: it is loaded into context every session,
+# and oversize means truncation. Format:
+#
+# - [Title](file.md) — hook that says when this memory matters
+#
+# Example lines (synthetic):
+- [User Prefers Plain Sql](user_prefers_plain_sql.md) — prefers hand-written SQL over query builders in personal projects
+- [Feedback Show Diffs Before Writes](feedback_show_diffs_before_writes.md) — always diff + approve before touching shared config files
+- [Project Recipe Box Import](project_recipe_box_import.md) — importer must normalize units before the tagging pass
+- [Reference Homelab Dashboard](reference_homelab_dashboard.md) — metrics dashboard on the router box, port 3000

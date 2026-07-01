@@ -1,0 +1,7 @@
+{
+  "id": "tether.memory-audit",
+  "mode": "write",
+  "requires": ["fs.read", "fs.write", "proc.exec"],
+  "side_effects": ["memory file edits after per-item approval"],
+  "aliases": ["audit-memory"]
+}
